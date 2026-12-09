@@ -187,18 +187,21 @@ export async function runRemoteClient(opts: ClientOptions): Promise<void> {
 		footer,
 		widgetsAbove: widgetsAboveContainer,
 		widgetsBelow: widgetsBelowContainer,
+		scrollbar: "auto",
+		scrollbarTrackStyle: (text: string) => getTheme().fg("scrollbarTrack", text),
+		scrollbarThumbStyle: (text: string) => getTheme().fg("scrollbarThumb", text),
 	});
 
-	if (tuiMode === "fullscreen") {
-		tui.addChild(viewport.root);
-	} else {
-		tui.addChild(chatContainer);
-		tui.addChild(pendingMessagesContainer);
-		tui.addChild(statusContainer);
-		tui.addChild(widgetsAboveContainer);
-		tui.addChild(editor);
-		tui.addChild(widgetsBelowContainer);
-		tui.addChild(footer);
+	tui.addChild(chatContainer);
+	tui.addChild(pendingMessagesContainer);
+	tui.addChild(statusContainer);
+	tui.addChild(widgetsAboveContainer);
+	tui.addChild(editor);
+	tui.addChild(widgetsBelowContainer);
+	tui.addChild(footer);
+
+	if (tuiMode === "fullscreen" && typeof (tui as any).setLayoutRoot === "function") {
+		(tui as any).setLayoutRoot(viewport.root);
 	}
 
 	tui.setFocus(editor);
