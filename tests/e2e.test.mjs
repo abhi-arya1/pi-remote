@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { registerPiModuleResolver } from "../src/resolver.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-process.env.PI_REMOTE_ROOT = rootDir;
+registerPiModuleResolver(rootDir);
 
 test("extensions-bridge loads clean-dark theme and compact-ui from colocated pi-extensions", async () => {
 	const { findPiExtensionsDir, loadClientUiExtensions, resolveToolRenderer } = await import(
@@ -41,10 +42,33 @@ test("daemon + transport WebSocket lifecycle, auth, health, and Pi RPC session",
 
 	try {
 		// Health endpoint works
-		const healthRes = await fetch(`http://127.0.0.1:${daemon.port}/health`);
+		const baseUrl = `http://127.0.0.1:${daemon.port}`;
+		const healthRes = await fetch(`${baseUrl}/health`);
 		assert.equal(healthRes.status, 200);
 		const health = await healthRes.json();
 		assert.equal(health.ok, true);
+
+		// Verify self-hosted no-git-clone installer endpoints
+		const installRes = await fetch(`${baseUrl}/install.sh`);
+		assert.equal(installRes.status, 200);
+		const installScript = await installRes.text();
+		assert.match(installScript, /bundle\.tar\.gz/);
+		assert.match(installScript, /clean-dark\.json/);
+
+		const bundleRes = await fetch(`${baseUrl}/bundle.tar.gz`);
+		assert.equal(bundleRes.status, 200);
+		const bundleBytes = new Uint8Array(await bundleRes.arrayBuffer());
+		assert.ok(bundleBytes.length > 500, "bundle.tar.gz should be non-empty");
+
+		const themeRes = await fetch(`${baseUrl}/ui/clean-dark.json`);
+		assert.equal(themeRes.status, 200);
+		const themeJson = await themeRes.json();
+		assert.equal(themeJson.name, "clean-dark");
+
+		const compactRes = await fetch(`${baseUrl}/ui/compact-ui.ts`);
+		assert.equal(compactRes.status, 200);
+		const compactSrc = await compactRes.text();
+		assert.match(compactSrc, /registerToolRenderer/);
 
 		// Unauthorized client is rejected
 		const badConn = new DaemonConnection(`ws://127.0.0.1:${daemon.port}`, "wrong-token");

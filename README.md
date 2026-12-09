@@ -1,71 +1,75 @@
 # pi-remote
 
-Low-latency remote TUI + headless daemon for [Pi](https://pi.dev), built directly on Pi's own `@earendil-works/pi-tui` components and colocated with [`abhi-arya1/pi-extensions`](https://github.com/abhi-arya1/pi-extensions).
+Low-latency remote TUI + headless daemon for [Pi](https://pi.dev), built directly on Pi's native `@earendil-works/pi-tui` + `@earendil-works/pi-coding-agent` components and colocated with [`abhi-arya1/pi-extensions`](https://github.com/abhi-arya1/pi-extensions).
 
-Instead of streaming terminal PTY keystrokes over a 300ms international link, `pi-remote` runs:
-- **Daemon (`abhia`):** manages persistent `pi --mode rpc` sessions over WebSocket, buffers events for instant reconnect, and exposes `/health` + session multiplexing.
-- **TUI Client (`abhi mbp`):** renders Pi's exact native components (`AssistantMessageComponent`, `UserMessageComponent`, `ToolExecutionComponent`, `CustomEditor`, `ExtensionSelectorComponent`, etc.) locally at **0ms typing/scrolling latency**, automatically loading `themes/clean-dark.json` and `extensions/compact-ui.ts` from the sibling `../pi-extensions` repo.
+Typing, scrolling, and rendering happen locally at **0ms latency** on your laptop while the agent loop, tools, MCP servers, and sessions stay on your remote box (`abhia`) over Tailscale.
 
-## Layout (colocated with `pi-extensions`)
+## Zero-git-clone Install (MacBook / Client)
 
-```text
-~/Code/
-├── pi-extensions/   # github.com/abhi-arya1/pi-extensions (clean-dark + compact-ui)
-└── pi-remote/       # github.com/abhi-arya1/pi-remote (this repo)
-```
-
-`pi-remote` automatically locates `../pi-extensions` (or `$PI_EXTENSIONS_DIR`) and Pi's managed install (`~/.pi/agent/install/current-version`), so there is no `npm install` step required on any machine that has Pi installed.
-
-## Quick start
-
-### 1. Start the daemon on `abhia` (bound to Tailscale IP)
+If the daemon is already running on `abhia` (`100.107.86.10:7331`), install on your Mac with a single command — **no `git clone`, no `npm install`, no `pi-extensions` clone needed**:
 
 ```bash
-cd ~/Code/pi-remote
-./bin/pi-remote.mjs daemon --host 100.107.86.10 --port 7331
+curl -fsSL http://100.107.86.10:7331/install.sh | bash
 ```
 
-(Optionally set `PI_REMOTE_TOKEN=<secret>` on both sides, or run under `systemd` / `rex`.)
+This installs `pi-remote` into `~/.local/bin/pi-remote`, caches `clean-dark.json` and `compact-ui.ts` straight from the daemon (falling back to sibling `../pi-extensions` if present), and saves `100.107.86.10:7331` as your default host.
 
-### 2. Connect from your MacBook (`abhi mbp`)
+Then just run:
+```bash
+pi-remote
+```
 
-Make sure Pi is installed on your Mac (`pi --version`) and both repos are cloned side-by-side:
+Update anytime with:
+```bash
+pi-remote update
+```
+
+## Host Setup (`abhia`)
+
+Run persistently as a `systemd --user` service (auto-detects Tailscale IP and symlinks `~/.local/bin/pi-remote`):
 
 ```bash
-mkdir -p ~/Code && cd ~/Code
-git clone https://github.com/abhi-arya1/pi-extensions.git
-git clone https://github.com/abhi-arya1/pi-remote.git
-cd ~/Code/pi-remote
-./bin/pi-remote.mjs connect 100.107.86.10
+./bin/pi-remote.mjs service install
 ```
 
-You can also link `pi-remote` into your `PATH`:
-
+Or run in the foreground:
 ```bash
-ln -sf ~/Code/pi-remote/bin/pi-remote.mjs ~/.local/bin/pi-remote
-pi-remote connect abhia
+pi-remote daemon --host 100.107.86.10 --port 7331 --cwd /home/abhia
 ```
 
-## Commands & Keybindings
+## Commands
 
-| Command / Key | Action |
-|---|---|
-| `pi-remote daemon [--host <ip>] [--port 7331]` | Start the remote Pi RPC daemon |
-| `pi-remote connect <host> [--new] [--cwd <dir>] [--session <id>]` | Attach native Pi TUI client |
-| `pi-remote ls <host>` | List active sessions on the daemon |
-| `pi-remote kill <host> <sessionId>` | Kill a remote session |
-| `Ctrl+O` / `/tools` | Toggle expanded tool cards (uses `compact-ui.ts`) |
+| Command | Description |
+| --- | --- |
+| `pi-remote` | Connect to saved `defaultHost` (or `PI_REMOTE_HOST` / `abhia`) |
+| `pi-remote <host>` | Connect to a specific host/IP |
+| `pi-remote --new --cwd ~/Code/app` | Create & attach a new remote session in a directory |
+| `pi-remote ls` | List active remote sessions |
+| `pi-remote kill <sessionId>` | Terminate a remote session |
+| `pi-remote config [set defaultHost <h>]` | View/set `~/.config/pi-remote/config.json` |
+| `pi-remote update` | Pull latest bundle + UI assets from the daemon |
+| `pi-remote service install\|status\|logs\|restart` | Manage Linux `systemd --user` daemon |
+
+## Keybindings & Slash Commands
+
+| Key / Command | Action |
+| --- | --- |
+| `Ctrl+O` / `/tools` | Toggle expanded tool output (`compact-ui.ts`) |
 | `Ctrl+T` | Toggle thinking blocks |
 | `Shift+Tab` | Cycle thinking level |
 | `Ctrl+P` | Cycle model |
-| `Esc` | Abort active remote turn |
-| `Ctrl+D` / `/detach` | Detach client (remote session stays alive) |
-| `/sessions` | Switch between or create remote daemon sessions |
-| `/new` or `/clear` | Start a fresh Pi session on remote |
-| `/compact` | Compact remote session context |
-| `!<cmd>` / `!!<cmd>` | Run bash command on remote box |
+| `Esc` | Abort current generation |
+| `Ctrl+D` / `/detach` | Detach (leaves remote Pi session running) |
+| `/sessions` | Switch between or create remote sessions |
+| `/new` / `/clear` | Start a fresh session |
+| `/compact` | Compact remote context |
+| `!<cmd>` | Run a bash command on the remote host |
 
-## Testing
+## How it stays zero-install
+
+`bin/pi-remote.mjs` uses Node's `module.registerHooks` to resolve `@earendil-works/*`, `ws`, and `jiti` directly from Pi's managed `~/.pi/agent/install/current-version` release — no `node_modules` folder or symlink needed.
+
+## Tests
 
 ```bash
 npm test

@@ -21,11 +21,15 @@ export interface ResolvedExtensions {
  * or $PI_EXTENSIONS_DIR, or ~/Code/pi-extensions, or ~/.pi/agent).
  */
 export function findPiExtensionsDir(): string | undefined {
+	const root = process.env.PI_REMOTE_ROOT;
 	const candidates = [
 		process.env.PI_EXTENSIONS_DIR,
-		process.env.PI_REMOTE_ROOT ? path.resolve(process.env.PI_REMOTE_ROOT, "..", "pi-extensions") : undefined,
+		root ? path.resolve(root, "..", "pi-extensions") : undefined,
 		path.join(os.homedir(), "Code", "pi-extensions"),
 		path.join(os.homedir(), "code", "pi-extensions"),
+		root ? path.join(root, "ui-cache") : undefined,
+		path.join(os.homedir(), ".local", "share", "pi-remote", "ui-cache"),
+		path.join(os.homedir(), ".pi", "agent"),
 	].filter((p): p is string => Boolean(p));
 
 	for (const dir of candidates) {

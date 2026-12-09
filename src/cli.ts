@@ -1,45 +1,58 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { runRemoteClient } from "./client.ts";
+import { getConfigPath, loadConfig, saveConfig } from "./config.ts";
 import { startDaemon } from "./daemon.ts";
 import { DEFAULT_PORT, PROTOCOL_VERSION } from "./protocol.ts";
 import { DaemonConnection } from "./transport.ts";
 
 function printHelp(): void {
+	const cfg = loadConfig();
+	const defaultHost = process.env.PI_REMOTE_HOST || cfg.defaultHost || "abhia";
 	console.log(`pi-remote v${PROTOCOL_VERSION} — 0ms local-echo Pi TUI over Tailscale / WebSocket
 
-Usage:
-  pi-remote daemon [options] [-- <extra pi args>]
-    Run the headless Pi RPC daemon (e.g. on abhia).
-    --host <ip>        Bind address (default: 0.0.0.0; tip: pass your Tailscale IP)
-    --port <n>         Port (default: ${DEFAULT_PORT})
-    --token <secret>   Optional shared secret (or set PI_REMOTE_TOKEN)
-    --cwd <dir>        Default working directory for new sessions
-    --pi-bin <path>    Path to pi executable (default: ~/.pi/agent/bin/pi)
+Quick usage:
+  pi-remote [target]                     Connect to ${defaultHost} (or saved defaultHost)
+  pi-remote connect <target> [options]   Connect with explicit options
+  pi-remote daemon [options]             Run the headless Pi RPC daemon
+  pi-remote ls [target]                  List active remote sessions
+  pi-remote kill <target> <sessionId>    Terminate a remote session
+  pi-remote config [set <k> <v>]         View or update ~/.config/pi-remote/config.json
+  pi-remote update [target]              Update client + cached UI from daemon (no git needed)
+  pi-remote service install|status|...   Manage systemd user service on Linux host
 
-  pi-remote connect <target> [options] [-- <extra pi args>]
-    Attach the native Pi TUI client (uses clean-dark + compact-ui from ../pi-extensions).
-    <target>           Host, host:port, or ws://host:port (e.g. abhia, 100.107.86.10)
-    --session <id>     Attach to a specific remote session ID
-    --new              Always create a new remote session
-    --cwd <dir>        Remote working directory when creating a new session
-    --token <secret>   Optional shared secret (or set PI_REMOTE_TOKEN)
-    --tui-mode <mode>  fullscreen (default) or regular
-    --extensions <dir> Path to abhi-arya1/pi-extensions (auto-detected at ../pi-extensions)
+Daemon options:
+  --host <ip>          Bind address (default: 0.0.0.0; tip: pass your Tailscale IP)
+  --port <n>           Port (default: ${DEFAULT_PORT})
+  --token <secret>     Optional shared secret (or set PI_REMOTE_TOKEN)
+  --cwd <dir>          Default working directory for new sessions
+  --pi-bin <path>      Path to pi executable (default: ~/.pi/agent/bin/pi)
 
-  pi-remote ls <target> [--token <secret>]
-    List active remote sessions on the daemon.
-
-  pi-remote kill <target> <sessionId> [--token <secret>]
-    Terminate a remote session on the daemon.
+Connect options:
+  --session <id>       Attach to a specific remote session ID
+  --new                Always create a new remote session
+  --cwd <dir>          Remote working directory when creating a new session
+  --token <secret>     Optional shared secret (or set PI_REMOTE_TOKEN)
+  --tui-mode <mode>    fullscreen (default) or regular
+  --extensions <dir>   Path to pi-extensions (auto-detected: ../pi-extensions, ui-cache, ~/.pi/agent)
 `);
 }
 
-function normalizeWsUrl(target: string): string {
+function normalizeWsUrl(target: string, defaultPort = DEFAULT_PORT): string {
 	if (target.startsWith("ws://") || target.startsWith("wss://")) return target;
 	if (target.startsWith("http://")) return "ws://" + target.slice(7);
 	if (target.startsWith("https://")) return "wss://" + target.slice(8);
 	const hasPort = /:\d+$/.test(target);
-	return `ws://${hasPort ? target : `${target}:${DEFAULT_PORT}`}`;
+	return `ws://${hasPort ? target : `${target}:${defaultPort}`}`;
+}
+
+function normalizeHttpUrl(target: string, defaultPort = DEFAULT_PORT): string {
+	const ws = normalizeWsUrl(target, defaultPort);
+	if (ws.startsWith("wss://")) return "https://" + ws.slice(6);
+	if (ws.startsWith("ws://")) return "http://" + ws.slice(5);
+	return ws;
 }
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean>; extra: string[] } {
@@ -75,12 +88,121 @@ function parseFlags(argv: string[]): { positional: string[]; flags: Record<strin
 	return { positional, flags, extra };
 }
 
+function detectTailscaleIp(): string | undefined {
+	try {
+		const out = execFileSync("tailscale", ["ip", "-4"], { encoding: "utf8", timeout: 2000 }).trim();
+		const first = out.split(/\r?\n/)[0]?.trim();
+		return first || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function handleServiceCommand(args: string[], flags: Record<string, string | boolean>): Promise<void> {
+	const sub = args[0] || "status";
+	if (process.platform !== "linux") {
+		console.error("`pi-remote service` currently manages systemd user services on Linux.");
+		process.exit(1);
+	}
+	const unitDir = path.join(os.homedir(), ".config", "systemd", "user");
+	const unitPath = path.join(unitDir, "pi-remote.service");
+
+	if (sub === "install") {
+		const rootDir = process.env.PI_REMOTE_ROOT || path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+		const binPath = path.join(rootDir, "bin", "pi-remote.mjs");
+		const host = typeof flags.host === "string" ? flags.host : detectTailscaleIp() || "0.0.0.0";
+		const port = typeof flags.port === "string" ? Number(flags.port) : DEFAULT_PORT;
+		const cwd = typeof flags.cwd === "string" ? flags.cwd : os.homedir();
+		const token = typeof flags.token === "string" ? flags.token : process.env.PI_REMOTE_TOKEN;
+
+		// Also ensure ~/.local/bin/pi-remote symlink exists
+		const localBin = path.join(os.homedir(), ".local", "bin");
+		mkdirSync(localBin, { recursive: true });
+		symlinkSync(binPath, path.join(localBin, "pi-remote"));
+
+		mkdirSync(unitDir, { recursive: true });
+		const envLines = [
+			`Environment=PATH=${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
+			token ? `Environment=PI_REMOTE_TOKEN=${token}` : "",
+		].filter(Boolean);
+
+		const unit = `[Unit]
+Description=pi-remote headless Pi RPC daemon
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${cwd}
+${envLines.join("\n")}
+ExecStart=${process.execPath} ${binPath} daemon --host ${host} --port ${port} --cwd ${cwd}
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+`;
+		writeFileSync(unitPath, unit, "utf8");
+		execFileSync("systemctl", ["--user", "daemon-reload"], { stdio: "inherit" });
+		execFileSync("systemctl", ["--user", "enable", "--now", "pi-remote.service"], { stdio: "inherit" });
+		console.log(`\nInstalled & started systemd user service: ${unitPath}`);
+		console.log(`  Listening on:  ws://${host}:${port}`);
+		console.log(`  Mac install:   curl -fsSL http://${host}:${port}/install.sh | bash`);
+		return;
+	}
+
+	if (sub === "uninstall") {
+		spawnSync("systemctl", ["--user", "disable", "--now", "pi-remote.service"], { stdio: "inherit" });
+		if (existsSync(unitPath)) {
+			const { unlinkSync } = await import("node:fs");
+			unlinkSync(unitPath);
+		}
+		spawnSync("systemctl", ["--user", "daemon-reload"], { stdio: "inherit" });
+		console.log("Removed pi-remote.service");
+		return;
+	}
+
+	if (sub === "logs") {
+		spawnSync("journalctl", ["--user", "-u", "pi-remote.service", "-n", "100", "--no-pager"], { stdio: "inherit" });
+		return;
+	}
+
+	if (["status", "restart", "start", "stop"].includes(sub)) {
+		const res = spawnSync("systemctl", ["--user", sub, "pi-remote.service", "--no-pager"], { stdio: "inherit" });
+		process.exit(res.status ?? 0);
+	}
+
+	console.error(`Unknown service subcommand: ${sub} (expected: install, uninstall, status, start, stop, restart, logs)`);
+	process.exit(1);
+}
+
 async function main(): Promise<void> {
 	const argv = process.argv.slice(2);
+	const cfg = loadConfig();
 	const cmd = argv[0];
 
-	if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
+	if (cmd === "-h" || cmd === "--help" || cmd === "help") {
 		printHelp();
+		return;
+	}
+
+	const knownCommands = new Set(["daemon", "connect", "ls", "list", "kill", "config", "update", "service"]);
+	const isImplicitConnect = !cmd || (!knownCommands.has(cmd) && !cmd.startsWith("-")) || cmd.startsWith("--");
+
+	if (isImplicitConnect) {
+		const { positional, flags, extra } = parseFlags(argv);
+		const target = positional[0] || process.env.PI_REMOTE_HOST || cfg.defaultHost || "abhia";
+		const url = normalizeWsUrl(target, cfg.defaultPort ?? DEFAULT_PORT);
+		const token = typeof flags.token === "string" ? flags.token : process.env.PI_REMOTE_TOKEN || cfg.token;
+		await runRemoteClient({
+			url,
+			token,
+			sessionId: typeof flags.session === "string" ? flags.session : undefined,
+			cwd: typeof flags.cwd === "string" ? flags.cwd : undefined,
+			newSession: Boolean(flags.new),
+			piArgs: extra,
+			tuiMode: flags["tui-mode"] === "regular" ? "regular" : cfg.tuiMode ?? "fullscreen",
+			extensionsDir: typeof flags.extensions === "string" ? flags.extensions : cfg.extensionsDir,
+		});
 		return;
 	}
 
@@ -102,10 +224,12 @@ async function main(): Promise<void> {
 			defaultPiArgs: extra,
 		});
 
+		const displayHost = daemon.host === "0.0.0.0" ? detectTailscaleIp() || "127.0.0.1" : daemon.host;
 		console.log(`pi-remote daemon listening on ws://${daemon.host}:${daemon.port} (host=${os.hostname()})`);
-		console.log(`  default cwd: ${defaultCwd}`);
-		console.log(`  auth token:  ${token ? "enabled" : "none (relying on Tailscale ACLs)"}`);
-		console.log(`  health:      http://${daemon.host === "0.0.0.0" ? "127.0.0.1" : daemon.host}:${daemon.port}/health`);
+		console.log(`  default cwd:   ${defaultCwd}`);
+		console.log(`  auth token:    ${token ? "enabled" : "none (relying on Tailscale ACLs)"}`);
+		console.log(`  health:        http://${displayHost}:${daemon.port}/health`);
+		console.log(`  one-line Mac:  curl -fsSL http://${displayHost}:${daemon.port}/install.sh | bash`);
 
 		const onSignal = async () => {
 			console.log("\npi-remote daemon shutting down...");
@@ -118,32 +242,26 @@ async function main(): Promise<void> {
 	}
 
 	if (cmd === "connect") {
-		const target = positional[0] || process.env.PI_REMOTE_HOST || "abhia";
-		const url = normalizeWsUrl(target);
-		const token = typeof flags.token === "string" ? flags.token : process.env.PI_REMOTE_TOKEN;
-		const sessionId = typeof flags.session === "string" ? flags.session : undefined;
-		const cwd = typeof flags.cwd === "string" ? flags.cwd : undefined;
-		const newSession = Boolean(flags.new);
-		const tuiMode = flags["tui-mode"] === "regular" ? "regular" : "fullscreen";
-		const extensionsDir = typeof flags.extensions === "string" ? flags.extensions : undefined;
-
+		const target = positional[0] || process.env.PI_REMOTE_HOST || cfg.defaultHost || "abhia";
+		const url = normalizeWsUrl(target, cfg.defaultPort ?? DEFAULT_PORT);
+		const token = typeof flags.token === "string" ? flags.token : process.env.PI_REMOTE_TOKEN || cfg.token;
 		await runRemoteClient({
 			url,
 			token,
-			sessionId,
-			cwd,
-			newSession,
+			sessionId: typeof flags.session === "string" ? flags.session : undefined,
+			cwd: typeof flags.cwd === "string" ? flags.cwd : undefined,
+			newSession: Boolean(flags.new),
 			piArgs: extra,
-			tuiMode,
-			extensionsDir,
+			tuiMode: flags["tui-mode"] === "regular" ? "regular" : cfg.tuiMode ?? "fullscreen",
+			extensionsDir: typeof flags.extensions === "string" ? flags.extensions : cfg.extensionsDir,
 		});
 		return;
 	}
 
 	if (cmd === "ls" || cmd === "list") {
-		const target = positional[0] || process.env.PI_REMOTE_HOST || "abhia";
-		const url = normalizeWsUrl(target);
-		const token = typeof flags.token === "string" ? flags.token : process.env.PI_REMOTE_TOKEN;
+		const target = positional[0] || process.env.PI_REMOTE_HOST || cfg.defaultHost || "abhia";
+		const url = normalizeWsUrl(target, cfg.defaultPort ?? DEFAULT_PORT);
+		const token = typeof flags.token === "string" ? flags.token : process.env.PI_REMOTE_TOKEN || cfg.token;
 		const conn = new DaemonConnection(url, token);
 		const hello = await conn.connect();
 		const sessions = await conn.listSessions();
@@ -163,19 +281,48 @@ async function main(): Promise<void> {
 	}
 
 	if (cmd === "kill") {
-		const target = positional[0];
-		const sessionId = positional[1];
-		if (!target || !sessionId) {
-			console.error("Usage: pi-remote kill <target> <sessionId>");
+		const target = positional.length >= 2 ? positional[0] : process.env.PI_REMOTE_HOST || cfg.defaultHost || "abhia";
+		const sessionId = positional.length >= 2 ? positional[1] : positional[0];
+		if (!sessionId) {
+			console.error("Usage: pi-remote kill [target] <sessionId>");
 			process.exit(1);
 		}
-		const url = normalizeWsUrl(target);
-		const token = typeof flags.token === "string" ? flags.token : process.env.PI_REMOTE_TOKEN;
+		const url = normalizeWsUrl(target, cfg.defaultPort ?? DEFAULT_PORT);
+		const token = typeof flags.token === "string" ? flags.token : process.env.PI_REMOTE_TOKEN || cfg.token;
 		const conn = new DaemonConnection(url, token);
 		await conn.connect();
 		await conn.killSession(sessionId);
 		conn.close();
 		console.log(`Killed remote session ${sessionId}`);
+		return;
+	}
+
+	if (cmd === "config") {
+		if (positional[0] === "set" && positional[1] && positional[2] !== undefined) {
+			const key = positional[1];
+			const val = positional[2];
+			const patch: Record<string, any> = {};
+			if (key === "defaultPort") patch[key] = Number(val);
+			else patch[key] = val;
+			const updated = saveConfig(patch);
+			console.log(`Updated ${getConfigPath()}:\n${JSON.stringify(updated, null, 2)}`);
+			return;
+		}
+		console.log(`Config path: ${getConfigPath()}`);
+		console.log(JSON.stringify(cfg, null, 2));
+		return;
+	}
+
+	if (cmd === "update") {
+		const target = positional[0] || process.env.PI_REMOTE_HOST || cfg.defaultHost || "abhia";
+		const httpUrl = normalizeHttpUrl(target, cfg.defaultPort ?? DEFAULT_PORT);
+		console.log(`Updating pi-remote from ${httpUrl}/install.sh ...`);
+		const res = spawnSync("bash", ["-c", `curl -fsSL "${httpUrl}/install.sh" | bash`], { stdio: "inherit" });
+		process.exit(res.status ?? 0);
+	}
+
+	if (cmd === "service") {
+		await handleServiceCommand(positional, flags);
 		return;
 	}
 

@@ -1,13 +1,15 @@
 import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { RpcExtensionUIRequest, RpcSessionState } from "@earendil-works/pi-coding-agent";
 import { WebSocket, WebSocketServer } from "ws";
+import { findPiExtensionsDir } from "./extensions-bridge.ts";
 import {
 	type ClientToDaemonMessage,
 	DEFAULT_PORT,
@@ -365,8 +367,59 @@ export async function startDaemon(opts: Partial<DaemonOptions> = {}): Promise<{
 
 	const sessions = new Map<string, ManagedPiSession>();
 
+	const rootDir = process.env.PI_REMOTE_ROOT || path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+
+	function buildBundleTarGz(): Buffer {
+		const files = ["package.json", "README.md", "bin", "src", "install.sh"].filter((f) =>
+			existsSync(path.join(rootDir, f)),
+		);
+		return execFileSync("tar", ["-czf", "-", "-C", rootDir, ...files], { maxBuffer: 20 * 1024 * 1024 });
+	}
+
+	function buildInstallScript(baseUrl: string): string {
+		return `#!/usr/bin/env bash
+set -euo pipefail
+
+BASE_URL="${baseUrl}"
+INSTALL_DIR="\${PI_REMOTE_INSTALL_DIR:-\$HOME/.local/share/pi-remote}"
+BIN_DIR="\${PI_REMOTE_BIN_DIR:-\$HOME/.local/bin}"
+
+echo "Installing pi-remote from \$BASE_URL -> \$INSTALL_DIR"
+mkdir -p "\$INSTALL_DIR" "\$BIN_DIR"
+
+curl -fsSL "\$BASE_URL/bundle.tar.gz" | tar -xz -C "\$INSTALL_DIR"
+chmod +x "\$INSTALL_DIR/bin/pi-remote.mjs"
+ln -sfn "\$INSTALL_DIR/bin/pi-remote.mjs" "\$BIN_DIR/pi-remote"
+
+# Cache clean-dark theme + compact-ui.ts from daemon so client looks 1:1 even without git-cloning pi-extensions
+EXT_CACHE="\$INSTALL_DIR/ui-cache"
+mkdir -p "\$EXT_CACHE/themes" "\$EXT_CACHE/extensions"
+curl -fsSL "\$BASE_URL/ui/clean-dark.json" -o "\$EXT_CACHE/themes/clean-dark.json" 2>/dev/null || true
+curl -fsSL "\$BASE_URL/ui/compact-ui.ts" -o "\$EXT_CACHE/extensions/compact-ui.ts" 2>/dev/null || true
+
+# Save default host so 'pi-remote' works with zero arguments
+CFG_DIR="\${PI_REMOTE_CONFIG_DIR:-\$HOME/.config/pi-remote}"
+mkdir -p "\$CFG_DIR"
+if [[ ! -f "\$CFG_DIR/config.json" ]]; then
+  HOST_ONLY="\${BASE_URL#http://}"
+  HOST_ONLY="\${HOST_ONLY#https://}"
+  printf '{\n  "defaultHost": "%s"\n}\n' "\$HOST_ONLY" > "\$CFG_DIR/config.json"
+fi
+
+echo ""
+echo "Installed: \$BIN_DIR/pi-remote"
+if [[ ":\$PATH:" != *":\$BIN_DIR:"* ]]; then
+  echo "Add to PATH: export PATH=\\"\$BIN_DIR:\\$PATH\\""
+fi
+echo "Run: pi-remote"
+`;
+	}
+
 	const server = http.createServer((req, res) => {
-		if (req.url === "/health") {
+		const urlObj = new URL(req.url || "/", `http://${req.headers.host || `${host}:${port}`}`);
+		const pathname = urlObj.pathname;
+
+		if (pathname === "/health") {
 			res.writeHead(200, { "content-type": "application/json" });
 			res.end(
 				JSON.stringify({
@@ -378,8 +431,53 @@ export async function startDaemon(opts: Partial<DaemonOptions> = {}): Promise<{
 			);
 			return;
 		}
+
+		if (pathname === "/install.sh") {
+			const reqHost = req.headers.host || `${host === "0.0.0.0" ? os.hostname() : host}:${port}`;
+			const baseUrl = `http://${reqHost}`;
+			res.writeHead(200, { "content-type": "text/x-shellscript; charset=utf-8" });
+			res.end(buildInstallScript(baseUrl));
+			return;
+		}
+
+		if (pathname === "/bundle.tar.gz") {
+			try {
+				const tarBuf = buildBundleTarGz();
+				res.writeHead(200, {
+					"content-type": "application/gzip",
+					"content-length": String(tarBuf.length),
+				});
+				res.end(tarBuf);
+			} catch (err: any) {
+				res.writeHead(500, { "content-type": "text/plain" });
+				res.end(`Failed to build bundle: ${err?.message || err}\n`);
+			}
+			return;
+		}
+
+		if (pathname === "/ui/clean-dark.json" || pathname === "/ui/compact-ui.ts") {
+			const extDir = findPiExtensionsDir();
+			const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+			const rel = pathname === "/ui/clean-dark.json" ? ["themes", "clean-dark.json"] : ["extensions", "compact-ui.ts"];
+			const candidates = [
+				extDir ? path.join(extDir, ...rel) : undefined,
+				path.join(agentDir, ...rel),
+			].filter((p): p is string => Boolean(p));
+			const found = candidates.find((p) => existsSync(p) && statSync(p).isFile());
+			if (found) {
+				res.writeHead(200, {
+					"content-type": pathname.endsWith(".json") ? "application/json; charset=utf-8" : "text/plain; charset=utf-8",
+				});
+				res.end(readFileSync(found));
+				return;
+			}
+			res.writeHead(404, { "content-type": "text/plain" });
+			res.end("Not found\n");
+			return;
+		}
+
 		res.writeHead(404, { "content-type": "text/plain" });
-		res.end("pi-remote daemon (connect via WebSocket)\n");
+		res.end("pi-remote daemon (connect via WebSocket, or install via /install.sh)\n");
 	});
 
 	const wss = new WebSocketServer({ server });
