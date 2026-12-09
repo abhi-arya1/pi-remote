@@ -8,19 +8,33 @@ import { startDaemon } from "./daemon.ts";
 import { DEFAULT_PORT, PROTOCOL_VERSION } from "./protocol.ts";
 import { DaemonConnection } from "./transport.ts";
 
+const PUBLIC_INSTALL_URL = "https://abhi-arya1.github.io/pi-remote/install.sh";
+
+function requireTarget(positional: string | undefined, cfgHost: string | undefined): string {
+	const target = positional || process.env.PI_REMOTE_HOST || cfgHost;
+	if (!target) {
+		console.error("No target host specified.");
+		console.error("Pass a host (e.g. `pi-remote connect my-box`) or save a default:");
+		console.error("  pi-remote config set defaultHost my-box:7331");
+		process.exit(1);
+	}
+	return target;
+}
+
 function printHelp(): void {
 	const cfg = loadConfig();
-	const defaultHost = process.env.PI_REMOTE_HOST || cfg.defaultHost || "abhia";
+	const defaultHost = process.env.PI_REMOTE_HOST || cfg.defaultHost;
+	const hostHint = defaultHost ? ` (default: ${defaultHost})` : "";
 	console.log(`pi-remote v${PROTOCOL_VERSION} — 0ms local-echo Pi TUI over Tailscale / WebSocket
 
-Quick usage:
-  pi-remote [target]                     Connect to ${defaultHost} (or saved defaultHost)
-  pi-remote connect <target> [options]   Connect with explicit options
+Usage:
+  pi-remote <host>                       Connect to a remote daemon${hostHint}
+  pi-remote connect <host> [options]     Connect with explicit options
   pi-remote daemon [options]             Run the headless Pi RPC daemon
-  pi-remote ls [target]                  List active remote sessions
-  pi-remote kill <target> <sessionId>    Terminate a remote session
+  pi-remote ls [host]                    List active remote sessions
+  pi-remote kill [host] <sessionId>      Terminate a remote session
   pi-remote config [set <k> <v>]         View or update ~/.config/pi-remote/config.json
-  pi-remote update [target]              Update client + cached UI from daemon (no git needed)
+  pi-remote update [host]                Update pi-remote from GitHub (or from a daemon host)
   pi-remote service install|status|...   Manage systemd user service on Linux host
 
 Daemon options:
@@ -190,7 +204,7 @@ async function main(): Promise<void> {
 
 	if (isImplicitConnect) {
 		const { positional, flags, extra } = parseFlags(argv);
-		const target = positional[0] || process.env.PI_REMOTE_HOST || cfg.defaultHost || "abhia";
+		const target = requireTarget(positional[0], cfg.defaultHost);
 		const url = normalizeWsUrl(target, cfg.defaultPort ?? DEFAULT_PORT);
 		const token = typeof flags.token === "string" ? flags.token : process.env.PI_REMOTE_TOKEN || cfg.token;
 		await runRemoteClient({
@@ -242,7 +256,7 @@ async function main(): Promise<void> {
 	}
 
 	if (cmd === "connect") {
-		const target = positional[0] || process.env.PI_REMOTE_HOST || cfg.defaultHost || "abhia";
+		const target = requireTarget(positional[0], cfg.defaultHost);
 		const url = normalizeWsUrl(target, cfg.defaultPort ?? DEFAULT_PORT);
 		const token = typeof flags.token === "string" ? flags.token : process.env.PI_REMOTE_TOKEN || cfg.token;
 		await runRemoteClient({
@@ -259,7 +273,7 @@ async function main(): Promise<void> {
 	}
 
 	if (cmd === "ls" || cmd === "list") {
-		const target = positional[0] || process.env.PI_REMOTE_HOST || cfg.defaultHost || "abhia";
+		const target = requireTarget(positional[0], cfg.defaultHost);
 		const url = normalizeWsUrl(target, cfg.defaultPort ?? DEFAULT_PORT);
 		const token = typeof flags.token === "string" ? flags.token : process.env.PI_REMOTE_TOKEN || cfg.token;
 		const conn = new DaemonConnection(url, token);
@@ -281,7 +295,7 @@ async function main(): Promise<void> {
 	}
 
 	if (cmd === "kill") {
-		const target = positional.length >= 2 ? positional[0] : process.env.PI_REMOTE_HOST || cfg.defaultHost || "abhia";
+		const target = positional.length >= 2 ? positional[0] : requireTarget(undefined, cfg.defaultHost);
 		const sessionId = positional.length >= 2 ? positional[1] : positional[0];
 		if (!sessionId) {
 			console.error("Usage: pi-remote kill [target] <sessionId>");
@@ -314,10 +328,10 @@ async function main(): Promise<void> {
 	}
 
 	if (cmd === "update") {
-		const target = positional[0] || process.env.PI_REMOTE_HOST || cfg.defaultHost || "abhia";
-		const httpUrl = normalizeHttpUrl(target, cfg.defaultPort ?? DEFAULT_PORT);
-		console.log(`Updating pi-remote from ${httpUrl}/install.sh ...`);
-		const res = spawnSync("bash", ["-c", `curl -fsSL "${httpUrl}/install.sh" | bash`], { stdio: "inherit" });
+		const target = positional[0];
+		const installUrl = target ? `${normalizeHttpUrl(target, cfg.defaultPort ?? DEFAULT_PORT)}/install.sh` : PUBLIC_INSTALL_URL;
+		console.log(`Updating pi-remote from ${installUrl} ...`);
+		const res = spawnSync("bash", ["-c", `curl -fsSL "${installUrl}" | bash`], { stdio: "inherit" });
 		process.exit(res.status ?? 0);
 	}
 

@@ -10,6 +10,7 @@ export interface ResolvedExtensions {
 	themePath?: string;
 	themeName: string;
 	theme: Theme;
+	tuiTurboTargets: string[];
 	markdownTransformers: MarkdownTransformer[];
 	toolRendererResolvers: Array<(toolName: string, next: () => ToolRenderers | undefined) => ToolRenderers | undefined>;
 	loadedExtensions: string[];
@@ -70,11 +71,15 @@ export async function loadColocatedTheme(
 }
 
 /**
- * Load pure-UI hooks from `abhi-arya1/pi-extensions` (specifically `compact-ui.ts`)
- * by feeding it a lightweight client-side shim of `ExtensionAPI`.
+ * Load pure-UI hooks from `abhi-arya1/pi-extensions` (`tui-turbo-core.ts`,
+ * `compact-ui.ts`, and `themes/clean-dark.json`) on the client.
  *
- * This gives the MacBook client the EXACT same tool cards and thinking/user
- * markdown transforms as local Pi on `abhia` — zero code duplication.
+ * - `tui-turbo-core.ts` patches `@earendil-works/pi-tui` in-place (Container
+ *   prefix reuse + O(log N) mouse hit-testing, TuiMainScreen diff fast-paths,
+ *   TuiAltScreen + ScrollView virtual resize, AltScreenSearchIndex incremental
+ *   indexing).
+ * - `compact-ui.ts` registers the exact same tool cards and thinking/user
+ *   markdown transforms as local Pi.
  */
 export async function loadClientUiExtensions(extensionsDir?: string): Promise<ResolvedExtensions> {
 	const dir = extensionsDir ?? findPiExtensionsDir();
@@ -83,7 +88,45 @@ export async function loadClientUiExtensions(extensionsDir?: string): Promise<Re
 	const toolRendererResolvers: Array<(toolName: string, next: () => ToolRenderers | undefined) => ToolRenderers | undefined> = [];
 	const loadedExtensions: string[] = [];
 	const warnings: string[] = [];
+	let tuiTurboTargets: string[] = [];
 
+	// 1. Install tui-turbo patches directly on the live @earendil-works/pi-tui prototypes
+	//    (Node native TS + registerPiModuleResolver ensures the exact same ESM module instance).
+	const turboCandidates = [
+		dir ? path.join(dir, "lib", "tui-turbo-core.ts") : undefined,
+		path.join(os.homedir(), ".pi", "agent", "lib", "tui-turbo-core.ts"),
+	].filter((p): p is string => Boolean(p));
+
+	const turboPath = turboCandidates.find((p) => existsSync(p));
+	if (turboPath) {
+		try {
+			const turboMod: any = await import(pathToFileURL(turboPath).href);
+			if (typeof turboMod?.installTuiTurbo === "function") {
+				let AltScreenSearchIndexClass: { prototype: Record<string, any> } | undefined;
+				try {
+					const piModules =
+						process.env.PI_NODE_MODULES ||
+						path.join(process.env.PI_REMOTE_ROOT || process.cwd(), "node_modules");
+					const searchModPath = path.join(piModules, "@earendil-works", "pi-tui", "dist", "alt-screen-search.js");
+					if (existsSync(searchModPath)) {
+						const searchMod = await import(pathToFileURL(searchModPath).href);
+						AltScreenSearchIndexClass = searchMod?.AltScreenSearchIndex;
+					}
+				} catch {
+					// optional
+				}
+				const stats = turboMod.installTuiTurbo(
+					AltScreenSearchIndexClass ? { AltScreenSearchIndexClass } : {},
+				);
+				tuiTurboTargets = Array.isArray(stats?.patchedTargets) ? [...stats.patchedTargets] : [];
+				loadedExtensions.push(turboPath);
+			}
+		} catch (err: any) {
+			warnings.push(`Failed to load tui-turbo-core.ts (${turboPath}): ${err?.message || err}`);
+		}
+	}
+
+	// 2. Load compact-ui.ts via jiti with aliases to Pi's node_modules
 	const compactUiCandidates = [
 		dir ? path.join(dir, "extensions", "compact-ui.ts") : undefined,
 		path.join(os.homedir(), ".pi", "agent", "extensions", "compact-ui.ts"),
@@ -92,8 +135,6 @@ export async function loadClientUiExtensions(extensionsDir?: string): Promise<Re
 	const compactUiPath = compactUiCandidates.find((p) => existsSync(p));
 	if (compactUiPath) {
 		try {
-			// Use jiti (bundled with Pi) with aliases pointing to Pi's node_modules so sibling
-			// ../pi-extensions/*.ts files resolve `@earendil-works/*` even without a node_modules inside pi-extensions.
 			const { createJiti } = await import("jiti");
 			const piModules =
 				process.env.PI_NODE_MODULES ||
@@ -140,6 +181,7 @@ export async function loadClientUiExtensions(extensionsDir?: string): Promise<Re
 		themePath,
 		themeName,
 		theme,
+		tuiTurboTargets,
 		markdownTransformers,
 		toolRendererResolvers,
 		loadedExtensions,

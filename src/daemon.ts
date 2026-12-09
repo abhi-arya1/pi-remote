@@ -391,11 +391,12 @@ curl -fsSL "\$BASE_URL/bundle.tar.gz" | tar -xz -C "\$INSTALL_DIR"
 chmod +x "\$INSTALL_DIR/bin/pi-remote.mjs"
 ln -sfn "\$INSTALL_DIR/bin/pi-remote.mjs" "\$BIN_DIR/pi-remote"
 
-# Cache clean-dark theme + compact-ui.ts from daemon so client looks 1:1 even without git-cloning pi-extensions
+# Cache clean-dark theme, compact-ui.ts, and tui-turbo-core.ts from daemon so client gets 1:1 UI + TUI turbo optimizations even without git-cloning pi-extensions
 EXT_CACHE="\$INSTALL_DIR/ui-cache"
-mkdir -p "\$EXT_CACHE/themes" "\$EXT_CACHE/extensions"
+mkdir -p "\$EXT_CACHE/themes" "\$EXT_CACHE/extensions" "\$EXT_CACHE/lib"
 curl -fsSL "\$BASE_URL/ui/clean-dark.json" -o "\$EXT_CACHE/themes/clean-dark.json" 2>/dev/null || true
 curl -fsSL "\$BASE_URL/ui/compact-ui.ts" -o "\$EXT_CACHE/extensions/compact-ui.ts" 2>/dev/null || true
+curl -fsSL "\$BASE_URL/ui/tui-turbo-core.ts" -o "\$EXT_CACHE/lib/tui-turbo-core.ts" 2>/dev/null || true
 
 # Save default host so 'pi-remote' works with zero arguments
 CFG_DIR="\${PI_REMOTE_CONFIG_DIR:-\$HOME/.config/pi-remote}"
@@ -455,10 +456,15 @@ echo "Run: pi-remote"
 			return;
 		}
 
-		if (pathname === "/ui/clean-dark.json" || pathname === "/ui/compact-ui.ts") {
+		if (pathname === "/ui/clean-dark.json" || pathname === "/ui/compact-ui.ts" || pathname === "/ui/tui-turbo-core.ts") {
 			const extDir = findPiExtensionsDir();
 			const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
-			const rel = pathname === "/ui/clean-dark.json" ? ["themes", "clean-dark.json"] : ["extensions", "compact-ui.ts"];
+			const rel =
+				pathname === "/ui/clean-dark.json"
+					? ["themes", "clean-dark.json"]
+					: pathname === "/ui/compact-ui.ts"
+						? ["extensions", "compact-ui.ts"]
+						: ["lib", "tui-turbo-core.ts"];
 			const candidates = [
 				extDir ? path.join(extDir, ...rel) : undefined,
 				path.join(agentDir, ...rel),

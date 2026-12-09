@@ -22,6 +22,8 @@ test("extensions-bridge loads clean-dark theme and compact-ui from colocated pi-
 	assert.equal(loaded.warnings.length, 0, `Unexpected warnings: ${loaded.warnings.join("; ")}`);
 	assert.ok(loaded.markdownTransformers.length >= 1, "Expected compact-ui markdown transformer");
 	assert.ok(loaded.toolRendererResolvers.length >= 1, "Expected compact-ui tool renderer resolver");
+	assert.ok(loaded.tuiTurboTargets.includes("Container"), `Expected tui-turbo Container patch, got: ${loaded.tuiTurboTargets.join(",")}`);
+	assert.ok(loaded.tuiTurboTargets.includes("ScrollView"), `Expected tui-turbo ScrollView patch, got: ${loaded.tuiTurboTargets.join(",")}`);
 
 	const bashRenderer = resolveToolRenderer(loaded.toolRendererResolvers, "bash");
 	assert.ok(bashRenderer?.renderCall, "Expected compact-ui renderCall for bash");
@@ -69,6 +71,11 @@ test("daemon + transport WebSocket lifecycle, auth, health, and Pi RPC session",
 		assert.equal(compactRes.status, 200);
 		const compactSrc = await compactRes.text();
 		assert.match(compactSrc, /registerToolRenderer/);
+
+		const turboRes = await fetch(`${baseUrl}/ui/tui-turbo-core.ts`);
+		assert.equal(turboRes.status, 200);
+		const turboSrc = await turboRes.text();
+		assert.match(turboSrc, /installTuiTurbo/);
 
 		// Unauthorized client is rejected
 		const badConn = new DaemonConnection(`ws://127.0.0.1:${daemon.port}`, "wrong-token");
